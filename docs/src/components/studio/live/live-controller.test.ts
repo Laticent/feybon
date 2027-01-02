@@ -3493,12 +3493,154 @@ describe('LiveController: present together', () => {
 			expect(served).toBeLessThanOrEqual(12);
 		});
 
+		it('a presenter slow to pack clips still gets every sentence to a member, and one gone quiet ends the wait', async () => {
+			const { g } = await presenting(async () => null);
+			// biome-ignore lint/suspicious/noExplicitAny: the presenter's answers, handed over at a pace of the test's own.
+			const gg = g as any;
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				gg.post = () => {};
+				const d = btoa(String.fromCharCode(...clip(400).bytes));
+				const all = [1, 2, 3, 4, 5].map((n) => String(n).repeat(16));
+				const got: Record<string, number | null> = {};
+				for (const hash of all) void g.actions.askClip(hash, 40).then((c) => void (got[hash[0]] = c?.bytes.length ?? null));
+				// Six seconds a clip: the fourth comes 24 s after it was asked for, past one sentence's own tries.
+				for (const hash of all.slice(0, 4)) {
+					await vi.advanceTimersByTimeAsync(6000);
+					gg.takeClip({ k: 'clip', h: hash, m: 'audio/mpeg', d });
+				}
+				await vi.advanceTimersByTimeAsync(0);
+				expect(got).toEqual({ 1: 400, 2: 400, 3: 400, 4: 400 });
+				// Nothing more arrives: the fifth is given up, so its caption is not held for good.
+				await vi.advanceTimersByTimeAsync(20_000);
+				expect(got[5]).toBeNull();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('a presenter that says it is still packing is waited for past 15 s, the last sentence included, and one stuck clip lets the next be packed', async () => {
+			const two = 'b'.repeat(16);
+			let give: (c: ReturnType<typeof clip>) => void = () => {};
+			const { h, g } = await presenting((hash) => (hash === HASH ? new Promise((r) => void (give = r)) : Promise.resolve(clip(200))));
+			/** Half seconds that pass, each with the network's own work done. */
+			const go = async (n: number) => {
+				for (let i = 0; i < n; i++) {
+					await tick(500);
+					await settle(h, g);
+				}
+			};
+			const got: Record<string, number | null> = {};
+			const ask = (hash: string) => void g.actions.askClip(hash, 40).then((c) => void (got[hash] = c?.bytes.length ?? null));
+			ask(HASH);
+			await go(50);
+			expect(got, 'given up on while it was being packed').toEqual({});
+			give(clip(300));
+			await go(4);
+			expect(got).toEqual({ [HASH]: 300 });
+			// This one is never packed. The sentence behind it is waited for, and comes once the presenter moves on from it.
+			const stuck = 'c'.repeat(16);
+			h.actions.serveClips((hash) => (hash === stuck ? new Promise((r) => void (give = r)) : Promise.resolve(clip(200))));
+			ask(stuck);
+			await go(1);
+			ask(two);
+			await go(50);
+			expect(got).toEqual({ [HASH]: 300 });
+			await go(20);
+			expect(got[two]).toBe(200);
+			h.dispose();
+			g.dispose();
+		});
+
+		it.each([4300, 4700, 5100, 5500])('a presenter who needs %i ms a clip packs them in the order they were asked for, and passes over one nobody waits for any more', async (ms) => {
+			const packed: string[] = [];
+			const [one, gone, two, three] = ['1', '2', '3', '4'].map((c) => c.repeat(16));
+			const { h, g } = await presenting((hash) => new Promise((r) => void setTimeout(() => { packed.push(hash); r(clip(200)); }, ms)));
+			const left = new AbortController();
+			const heard: string[] = [];
+			for (const hash of [one, gone, two, three]) {
+				void g.actions.askClip(hash, 40, hash === gone ? left.signal : undefined).then((c) => void (c && heard.push(hash)));
+				// Apart, so that each asks again at its own moment: the last one's comes first after a clip is done.
+				await tick(400);
+				await settle(h, g);
+			}
+			left.abort();
+			for (let i = 0; i < 200; i++) {
+				await tick(100);
+				await settle(h, g);
+			}
+			expect(packed).toEqual([one, two, three]);
+			expect(heard).toEqual([one, two, three]);
+			h.dispose();
+			g.dispose();
+		});
+
+		it('a presenter that only ever says it is packing is waited for 45 s, and a clip that comes after that is not taken', async () => {
+			const { h, g } = await presenting(() => new Promise(() => {}));
+			// biome-ignore lint/suspicious/noExplicitAny: the presenter's word, sent for as long as it is asked.
+			const hh = h as any;
+			hh.serveClip = (from: string, hash: string) => hh.post({ k: 'clip', h: hash, busy: true }, from);
+			let got: unknown;
+			void g.actions.askClip(HASH, 40).then((c) => void (got = c));
+			for (let i = 0; i < 43; i++) {
+				await tick(1000);
+				await settle(h, g);
+			}
+			expect(got, 'witness: still waiting').toBeUndefined();
+			for (let i = 0; i < 5; i++) {
+				await tick(1000);
+				await settle(h, g);
+			}
+			expect(got).toBeNull();
+			hh.post({ k: 'clip', h: HASH, m: 'audio/mpeg', d: btoa(String.fromCharCode(...clip(300).bytes)) });
+			await settle(h, g);
+			// biome-ignore lint/suspicious/noExplicitAny: what the member holds.
+			expect((g as any).clipHave.size, 'a clip nobody waits for was kept').toBe(0);
+			h.dispose();
+			g.dispose();
+		});
+
+		/** Everyone asks for a sentence the presenter is still packing; `cut` happens, and each waiting time is read on the fake clock. */
+		const waitedThrough = async (members: Ctl[], cut: () => void) => {
+			const ended = new Map<Ctl, number>();
+			for (const g of members) void g.actions.askClip(HASH, 40).then((c) => void (c === null && ended.set(g, Date.now())));
+			await tick(2000);
+			expect(ended.size, 'witness: still waiting').toBe(0);
+			const at = Date.now();
+			cut();
+			for (let i = 0; i < 40 && ended.size < members.length; i++) await tick(500);
+			expect(ended.size, 'a listener was left waiting').toBe(members.length);
+			return members.map((g) => (ended.get(g) as number) - at);
+		};
+
+		it('a member whose own connection is cut during a wait goes on within 15 s', async () => {
+			const { h, g } = await presenting(() => new Promise(() => {}));
+			// biome-ignore lint/suspicious/noExplicitAny: the test drops the member's transport like a sleeping phone.
+			const [waited] = await waitedThrough([g], () => net.current?.drop((g as any).rt.session.getState().selfId));
+			expect(waited).toBeLessThanOrEqual(15_000);
+			h.dispose();
+			g.dispose();
+		});
+
+		it('a presenter whose connection is cut during a wait leaves nobody waiting, and the next host takes over', async () => {
+			const { h, g: amina } = await presenting(() => new Promise(() => {}));
+			const { g: chen } = await member(h, 'Chen');
+			await until(() => chen.view().present?.voice === true && amina.view().heir === 'you', h, amina, chen);
+			// biome-ignore lint/suspicious/noExplicitAny: the test drops the host's transport like a sleeping phone.
+			const waited = await waitedThrough([amina, chen], () => net.current?.drop((h as any).rt.session.getState().selfId));
+			expect(Math.max(...waited)).toBeLessThanOrEqual(15_000);
+			await until(() => amina.view().isHost && !chen.view().hostAway, amina, chen);
+			expect(chen.view().present ?? null, 'the presentation is over').toBeNull();
+			amina.dispose();
+			chen.dispose();
+		});
+
 		it('a clip is not sent to the same member twice in a few seconds, however often they ask', async () => {
 			const { h, g } = await presenting(async () => clip(200));
 			let sent = 0;
 			const real = (h as unknown as { post: (p: { k: string }, to?: string) => void }).post.bind(h);
-			(h as unknown as { post: (p: { k: string }, to?: string) => void }).post = (p, to) => {
-				if (p.k === 'clip') sent++;
+			(h as unknown as { post: (p: { k: string; d?: string }, to?: string) => void }).post = (p, to) => {
+				if (p.k === 'clip' && p.d) sent++;
 				real(p, to);
 			};
 			// biome-ignore lint/suspicious/noExplicitAny: a retrying member asking again before the answer lands.
